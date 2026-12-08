@@ -10,8 +10,21 @@ final class MacHandoff: NSObject {
     private var timer: Timer?
     private var routeAttempted = false
     private var completion: ((Bool, String) -> Void)?
+    /// Device whose `openConnection` this executor issued and has not yet seen linked.
+    private var pendingDevice: IOBluetoothDevice?
     func cancel() { speakerGuard.release(); reset() }
-    private func reset() { mark("verification_closed"); timing = nil; id = ""; timer?.invalidate(); timer = nil; completion = nil }
+    private func reset() { mark("verification_closed"); withdrawPendingConnection(); timing = nil; id = ""; timer?.invalidate(); timer = nil; completion = nil }
+    /// bluetoothd keeps an unanswered request in this process's classic session even after a page
+    /// timeout, and silently ignores every later `openConnection` for the same device as a duplicate.
+    /// Withdraw our own still-unlinked request so the next takeover pages again. A linked device is
+    /// never closed here: cancellation must not disconnect headphones.
+    private func withdrawPendingConnection() {
+        guard let device = pendingDevice else { return }
+        pendingDevice = nil
+        guard !device.isConnected() else { return }
+        let result = device.closeConnection()
+        mark("pending_connect_withdrawn", fields: ["status": Int(result)])
+    }
     private var timing: (([String: Any]) -> Void)?
     private var started: TimeInterval = 0
     private var stages = Set<String>()
@@ -40,6 +53,7 @@ final class MacHandoff: NSObject {
             mark("connect_requested")
             let result = device.openConnection(self, withPageTimeout: 8000, authenticationRequired: false)
             mark("connect_api_returned", fields: ["status": Int(result)])
+            pendingDevice = device
             if result != kIOReturnSuccess { finish(false, "蓝牙连接请求失败（\(result)）"); return }
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
@@ -49,6 +63,7 @@ final class MacHandoff: NSObject {
             let mutationsAllowed = mayMutate()
             if !mutationsAllowed { self.mark("read_only") }
             guard device.isConnected() else { return }
+            self.pendingDevice = nil
             self.mark("bluetooth_link_observed")
             let normalized = address.filter { $0.isHexDigit }.uppercased()
             let outputs = (MacObservation.words(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDevices) ?? []).filter { deviceID in
