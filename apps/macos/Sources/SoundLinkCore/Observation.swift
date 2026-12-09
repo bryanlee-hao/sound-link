@@ -86,12 +86,32 @@ public final class ObservationEngine {
     /// because a sleeping phone may not report again for a long time.
     public static let offlineRetryCooldown: TimeInterval = 30
     public var offlineRetryBlocked: Bool { failedAt.map { clock() - $0 < Self.offlineRetryCooldown } ?? false }
+    /// A no-session probe never mutes, so a failure only rate-limits Bluetooth paging.
+    public static let probeRetryCooldown: TimeInterval = 30
+    private var probeFailedAt: TimeInterval?
+    public var probeRetryBlocked: Bool { probeFailedAt.map { clock() - $0 < Self.probeRetryCooldown } ?? false }
+    public func suspendProbe(generation: Int) {
+        guard generation == coordinationGeneration else { return }
+        probeFailedAt = clock(); candidate = ""
+    }
+    public var probeCandidate: Bool { candidate == "mac_probe" && clock() < candidateUntil }
+    /// Mac-side preconditions for paging the target without a usage session. The phone must have
+    /// synced in this coordination lifetime (baseline) and its last trusted sample must be unprotected.
+    private var probeUseValid: Bool {
+        target.ready && phoneUseAt == nil && !lastPhoneProtected && !probeRetryBlocked && mac.targetRevision == target.revision &&
+            mac.connection == "disconnected" && mac.playing == "active" && mac.ageMs < 10000 && mac.isAudioReadable
+    }
     public var offlineUseValid: Bool { allowOfflineMac && target.ready && !lastPhoneProtected && phoneUseAt != nil && !offlineRetryBlocked }
     public var usageStatus: String {
         if let failedAt, offlineRetryBlocked {
             return "失联接管冷却中：" + offlineFailure + "；\(Int(max(0, Self.offlineRetryCooldown - (clock() - failedAt)))) 秒后允许重试"
         }
-        guard let age = phoneUseAge else { return "暂无耳机使用会话，失联时不接管" }
+        guard let age = phoneUseAge else {
+            if let probeFailedAt, probeRetryBlocked {
+                return "暂无耳机使用会话 · 试连冷却中，\(Int(max(0, Self.probeRetryCooldown - (clock() - probeFailedAt)))) 秒后新起播可再试"
+            }
+            return "暂无耳机使用会话 · 新起播时不静音试连一次"
+        }
         return "使用会话保留 · 最近连接确认距今 \(Int(age)) 秒 · " + (offlineUseValid ? "允许失联接管，无固定到期时间" : "失联开关关闭或存在保护")
     }
     public func suspendOfflineUse(_ reason: String, generation: Int) {
@@ -156,7 +176,7 @@ public final class ObservationEngine {
             try save(next)
         }
     }
-    public func invalidate() { coordinationGeneration += 1; phoneUseAt = nil; failedAt = nil; offlineFailure = ""; lastPhoneProtected = true; syncBaseline = false; wasFresh = false; baseline = ""; candidate = ""; received = -1; epoch = ""; phone = AudioObservation() }
+    public func invalidate() { coordinationGeneration += 1; phoneUseAt = nil; failedAt = nil; probeFailedAt = nil; offlineFailure = ""; lastPhoneProtected = true; syncBaseline = false; wasFresh = false; baseline = ""; candidate = ""; received = -1; epoch = ""; phone = AudioObservation() }
     public func receive(_ object: Any?, epoch: String) {
         guard let value = AudioObservation.decode(object) else { candidate = ""; wasFresh = false; received = -1; phoneUseAt = nil; return }
         let recovering = received < 0 || phoneAge >= 10 || self.epoch != epoch || phone.instance != value.instance || value.stateSync == true || phone.localControlGeneration != value.localControlGeneration
@@ -199,12 +219,25 @@ public final class ObservationEngine {
                 nextTitle = "候选建议：手机 → Mac（手机暂离线）"
                 why = "使用会话有效，最近连接确认距今 \(Int(phoneUseAge ?? 0)) 秒；Mac 单次连接并验证，不等待手机、不补发暂停。当前手机通话和耳机归属未知"
             } else {
-                candidate = ""; why = usageStatus + "；等待合格的新起播，本轮不连接"
+                let probe = sameBaseline && allowOfflineMac && probeUseValid
+                if probe && newMac { candidate = "mac_probe"; candidateUntil = now + 8 }
+                if probe && candidate == "mac_probe" && now < candidateUntil {
+                    nextTitle = "候选建议：Mac 试连耳机（手机暂离线）"
+                    why = "暂无使用会话；Mac 不静音试连一次，未连上则声音保持原输出。当前手机通话和耳机归属未知"
+                } else {
+                    candidate = ""; why = usageStatus + "；等待合格的新起播，本轮不连接"
+                }
             }
         }
         else if mac.targetRevision != target.revision || phone.targetRevision != target.revision { why = "目标耳机版本尚未同步，等待两端确认"; baseline = ""; candidate = "" }
         else if !mac.isAudioReadable || !phone.isAudioReadable || mac.connection == "unknown" || phone.connection == "unknown" || mac.playing == "unknown" || phone.playing == "unknown" { why = "连接或播放状态未知，保守保护，无法可靠判断"; candidate = "" }
-        else if mac.connection == "disconnected" && phone.connection == "disconnected" { why = "两端均未连接目标耳机，按规则不介入"; candidate = "" }
+        else if mac.connection == "disconnected" && phone.connection == "disconnected" {
+            if probeUseValid && newMac && !newPhone { candidate = "mac_probe"; candidateUntil = now + 8 }
+            if probeUseValid && candidate == "mac_probe" && now < candidateUntil {
+                nextTitle = "候选建议：Mac 试连耳机"
+                why = "两端均未连接目标耳机；Mac 新起播不静音试连一次，未连上则声音保持原输出"
+            } else { candidate = ""; why = "两端均未连接目标耳机，按规则不介入" }
+        }
         else if mac.connection == "connected" && phone.connection == "connected" { why = "耳机同时连接两端，音频归属需进一步验证"; candidate = "" }
         else if (mac.connection == "connected" && mac.protectedAudio) || (phone.connection == "connected" && phone.protectedAudio) { why = "当前持有耳机的一端存在输入或通话保护，暂不自动抢占"; candidate = "" }
         else {
@@ -230,8 +263,8 @@ public final class ObservationEngine {
         title = nextTitle; reason = why
     }
     public var actionCandidate: String? {
-        guard clock() < candidateUntil, candidate == "phone" || candidate == "mac" || candidate == "mac_offline" else { return nil }
-        return candidate == "mac_offline" ? "mac" : candidate
+        guard clock() < candidateUntil, ["phone", "mac", "mac_offline", "mac_probe"].contains(candidate) else { return nil }
+        return candidate == "phone" ? "phone" : "mac"
     }
     public var object: [String: Any] {
         let targetObject = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(target))) as? [String: Any] ?? [:]

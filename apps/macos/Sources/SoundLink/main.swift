@@ -532,7 +532,7 @@ final class Application: NSObject, NSApplicationDelegate {
         }
         guard preMuteID != nil else { return }
         preMuteID = nil
-        if manualOperation == nil && handoff.transaction?.destination != "mac" { hardware.speakerGuard.release() }
+        if manualOperation == nil && (handoff.transaction?.destination != "mac" || handoff.transaction?.probe == true) { hardware.speakerGuard.release() }
     }
     func applicationWillTerminate(_ note: Notification) { cancelManual(); handoff.cancel("Mac 退出"); hardware.cancel(); hardware.speakerGuard.stop(); diagnostics?.event("mac_exit", data: [:]); watchdog.stop(); timer?.invalidate(); audioTimer?.invalidate(); control?.stop(); engine?.suspend(); discovery?.stop() }
 }

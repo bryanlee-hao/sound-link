@@ -661,7 +661,7 @@ final class ProductWindow: NSObject, NSToolbarDelegate {
         state.stringValue = both ? L("两端都已连接", "Connected to both devices") : macConnected ? L("正在此 Mac 上使用", "In use on this Mac") : phoneConnected ? L("正在 Android 上使用", "In use on Android") : !fresh ? L("手机状态未知", "Phone status unknown") : L("耳机未连接", "Headphones not connected")
         if !app.handoff.enabled { state.stringValue = L("自动切换已暂停", "Automatic switching paused") }
         if app.paused { state.stringValue = L("设备连接已暂停", "Device connection paused") }
-        if app.handoff.transaction != nil || app.manualOperation != nil { state.stringValue = app.manualOperation != nil || app.handoff.transaction?.destination == "mac" ? L("正在切换到 Mac…", "Switching to Mac…") : L("正在切换到手机…", "Switching to phone…") }
+        if app.handoff.transaction != nil || app.manualOperation != nil { state.stringValue = app.manualOperation == nil && app.handoff.transaction?.probe == true ? L("正在尝试连接耳机…", "Trying to connect headphones…") : app.manualOperation != nil || app.handoff.transaction?.destination == "mac" ? L("正在切换到 Mac…", "Switching to Mac…") : L("正在切换到手机…", "Switching to phone…") }
         if app.handoff.enabled && app.handoff.transaction == nil && app.handoff.lastOutcome == "failed" { state.stringValue = L("切换未成功，请查看诊断", "Couldn’t switch. Check Diagnostics.") }
         if !app.manualMessage.isEmpty { state.stringValue = app.manualMessage }
         if !app.failure.isEmpty { state.stringValue = L("连接服务需要处理，请查看诊断", "Connection needs attention. Check diagnostics.") }

@@ -13,6 +13,8 @@ public final class HandoffEngine {
         public let mac: AudioObservation, phone: AudioObservation
         public let deadline: TimeInterval
         public let offlineMac: Bool
+        /// No usage session exists: page once without muting the speaker or locking on failure.
+        public let probe: Bool
         public let generation: Int
     }
     public var enabled = false
@@ -56,7 +58,7 @@ public final class HandoffEngine {
         status = message
         history.insert(DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium) + " · " + message, at: 0)
         history = Array(history.prefix(6))
-        changed?(message, ["id": transaction?.id ?? "", "phase": phase, "offlineMac": transaction?.offlineMac ?? false, "usageStatus": observation?.usageStatus ?? "", "offlineRetryBlocked": observation?.offlineRetryBlocked ?? false])
+        changed?(message, ["id": transaction?.id ?? "", "phase": phase, "offlineMac": transaction?.offlineMac ?? false, "probe": transaction?.probe ?? false, "usageStatus": observation?.usageStatus ?? "", "offlineRetryBlocked": observation?.offlineRetryBlocked ?? false])
     }
     public func cancel(_ reason: String) {
         lastOutcome = ""
@@ -115,7 +117,7 @@ public final class HandoffEngine {
                 cancel("目标或观察实例已变化，取消旧动作"); return
             }
             if now >= t.deadline || (phase.hasPrefix("pausing") && now >= pauseUntil) {
-                finish(phase.hasPrefix("pausing") ? "接管成功 · 旧端暂停未确认，已跳过" : "接管超时（\(Int(t.destination == "mac" ? Self.macDeadlineSeconds : Self.phoneDeadlineSeconds)) 秒）· 不重试、不回滚"); return
+                finish(phase.hasPrefix("pausing") ? "接管成功 · 旧端暂停未确认，已跳过" : t.probe ? "试连未连上（\(Int(Self.macDeadlineSeconds)) 秒）· 声音保持原输出" : "接管超时（\(Int(t.destination == "mac" ? Self.macDeadlineSeconds : Self.phoneDeadlineSeconds)) 秒）· 不重试、不回滚"); return
             }
             if phase == "connecting_mac" { _ = macCanMutate(t.id, observation: o) }
             return
@@ -129,13 +131,14 @@ public final class HandoffEngine {
         seen.insert(key)
         if seen.count > 512 { seen = [key] }
         guard now >= cooldown else { report("切换冷却中 · 忽略本轮新起播"); return }
-        let offline = direction == "mac" && o.offlineCandidate && o.offlineUseValid
-        guard phoneReady, offline || o.phoneAge < 10 else { report("等待手机控制授权及新鲜状态 · 本轮不连接"); return }
+        let probe = direction == "mac" && o.probeCandidate
+        let offline = direction == "mac" && !probe && o.offlineCandidate && o.offlineUseValid
+        guard phoneReady, probe || offline || o.phoneAge < 10 else { report("等待手机控制授权及新鲜状态 · 本轮不连接"); return }
         guard direction != "mac" || o.mac.media else { report("Mac 当前没有新的输出候选 · 不接管"); return }
-        let t = Transaction(id: UUID().uuidString, destination: direction, epoch: o.sessionEpoch, target: o.target, mac: o.mac, phone: o.phone, deadline: now + (direction == "mac" ? Self.macDeadlineSeconds : Self.phoneDeadlineSeconds), offlineMac: offline, generation: o.coordinationGeneration)
+        let t = Transaction(id: UUID().uuidString, destination: direction, epoch: o.sessionEpoch, target: o.target, mac: o.mac, phone: o.phone, deadline: now + (direction == "mac" ? Self.macDeadlineSeconds : Self.phoneDeadlineSeconds), offlineMac: offline, probe: probe, generation: o.coordinationGeneration)
         macReadOnly = false; routeProven = false
         lastOutcome = ""; transaction = t; phase = direction == "phone" ? "connecting_phone" : "connecting_mac"
-        report(direction == "phone" ? "手机正在接管 · 等待耳机及媒体路由" : offline ? "Mac 离线接管 · 单次连接，不补发手机暂停" : "Mac 正在接管 · 等待耳机及输出路由")
+        report(direction == "phone" ? "手机正在接管 · 等待耳机及媒体路由" : probe ? "Mac 试连 · 无使用会话，不静音，单次连接" : offline ? "Mac 离线接管 · 单次连接，不补发手机暂停" : "Mac 正在接管 · 等待耳机及输出路由")
         if direction == "mac" { macAction = t }
     }
     /// Whether a pending (not yet sustained) Mac output may mute the built-in speaker early.
@@ -168,14 +171,15 @@ public final class HandoffEngine {
     public func macVerified(_ id: String, observation o: ObservationEngine) {
         guard valid(id), phase == "connecting_mac" else { return }
         remember(o); routeProven = true
-        if transaction?.offlineMac == true { finish("Mac 路由已确认 · 失联接管完成，不补发手机暂停") }
+        if transaction?.probe == true { finish("Mac 路由已确认 · 试连完成，不补发手机暂停") }
+        else if transaction?.offlineMac == true { finish("Mac 路由已确认 · 失联接管完成，不补发手机暂停") }
         else if macCanMutate(id, observation: o) { connected(id) }
         else { finish("Mac 路由已确认 · 状态曾变化，跳过旧端暂停") }
     }
     public func lifetimeValid(_ id: String, observation o: ObservationEngine) -> Bool {
         guard enabled, let t = transaction, t.id == id, t.generation == o.coordinationGeneration,
               t.target.revision == o.target.revision, t.mac.instance == o.mac.instance else { return false }
-        return t.offlineMac || (t.epoch == o.sessionEpoch && t.phone.instance == o.phone.instance)
+        return t.offlineMac || t.probe || (t.epoch == o.sessionEpoch && t.phone.instance == o.phone.instance)
     }
     public func takeMacAction() -> Transaction? { defer { macAction = nil }; return macAction }
     public func takeMacPause() -> Transaction? { defer { macPause = nil }; return macPause }
@@ -188,15 +192,22 @@ public final class HandoffEngine {
         report(t.destination == "phone" ? "手机已接管 · 尽力暂停 Mac" : "Mac 已接管 · 尽力暂停手机")
         if t.destination == "phone" { macPause = t }
     }
-    public func failed(_ id: String, _ reason: String) { if valid(id) { finish(reason) } }
+    public func failed(_ id: String, _ reason: String) {
+        guard valid(id) else { return }
+        finish(transaction?.probe == true ? "试连未连上：\(reason) · 声音保持原输出" : reason)
+    }
     public func pauseResult(_ id: String, _ reason: String) { if valid(id) { finish("手机已接管 · " + reason) } }
     private func finish(_ message: String, consume: Bool = true) {
         if let t = transaction, t.offlineMac, !routeProven {
             observation?.suspendOfflineUse(message, generation: t.generation)
         }
-        lastOutcome = routeProven ? "succeeded" : "failed"
+        // A failed probe muted nothing and changed no route: it is not a user-visible failure,
+        // and it must not back off the phone's own takeover.
+        let quietFailure = transaction?.probe == true && !routeProven
+        if quietFailure, let t = transaction { observation?.suspendProbe(generation: t.generation) }
+        lastOutcome = routeProven ? "succeeded" : quietFailure ? "" : "failed"
         if consume { consumeObserved(afterRouteProof: routeProven ? transaction : nil) }
-        phase = "finished"; report(message); transaction = nil; macAction = nil; macPause = nil; cooldown = routeProven ? 0 : clock() + 10
+        phase = "finished"; report(message); transaction = nil; macAction = nil; macPause = nil; cooldown = routeProven || quietFailure ? 0 : clock() + 10
     }
     public var object: [String: Any] {
         var result: [String: Any] = ["enabled": enabled, "status": status, "history": history, "phoneReady": phoneReady, "phase": phase, "lastOutcome": lastOutcome, "cooldown": clock() < cooldown]

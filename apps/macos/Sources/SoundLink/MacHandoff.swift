@@ -33,22 +33,23 @@ final class MacHandoff: NSObject {
         timing?(["id": id, "stage": stage, "sinceStartMs": max(0, Int((MonotonicTime.now - started) * 1000)), "pollIntervalMs": 250].merging(fields) { _, new in new })
     }
     func connect(_ t: HandoffEngine.Transaction, valid: @escaping () -> Bool, mayMutate: @escaping () -> Bool, progress: @escaping ([String: Any]) -> Void, completion: @escaping (Bool, String) -> Void) {
-        perform(id: t.id, address: t.target.macAddress, eventAgeMs: t.mac.eventAgeMs ?? -1, valid: valid, mayMutate: mayMutate, progress: progress, completion: completion)
+        perform(id: t.id, address: t.target.macAddress, eventAgeMs: t.mac.eventAgeMs ?? -1, mutesSpeaker: !t.probe, valid: valid, mayMutate: mayMutate, progress: progress, completion: completion)
     }
     func connectManually(address: String, valid: @escaping () -> Bool, progress: @escaping ([String: Any]) -> Void, completion: @escaping (Bool, String) -> Void) {
-        perform(id: UUID().uuidString, address: address, eventAgeMs: -1, valid: valid, mayMutate: valid, progress: progress, completion: completion)
+        perform(id: UUID().uuidString, address: address, eventAgeMs: -1, mutesSpeaker: true, valid: valid, mayMutate: valid, progress: progress, completion: completion)
     }
-    private func perform(id operationID: String, address: String, eventAgeMs: Double, valid: @escaping () -> Bool, mayMutate: @escaping () -> Bool, progress: @escaping ([String: Any]) -> Void, completion: @escaping (Bool, String) -> Void) {
+    private func perform(id operationID: String, address: String, eventAgeMs: Double, mutesSpeaker: Bool, valid: @escaping () -> Bool, mayMutate: @escaping () -> Bool, progress: @escaping ([String: Any]) -> Void, completion: @escaping (Bool, String) -> Void) {
         // Release only an older operation's mute; a provisional pre-mute is taken over by `begin`.
         if id.isEmpty { reset() } else { cancel() }
         id = operationID; self.completion = completion; routeAttempted = false
         started = MonotonicTime.now; stages = []; timing = progress
-        mark("executor_started", fields: ["edgeToExecutorMs": eventAgeMs, "initialLinkConnected": IOBluetoothDevice(addressString: address)?.isConnected() ?? false])
+        mark("executor_started", fields: ["edgeToExecutorMs": eventAgeMs, "speakerMuted": mutesSpeaker, "initialLinkConnected": IOBluetoothDevice(addressString: address)?.isConnected() ?? false])
         guard valid(), mayMutate() else { finish(false, "连接前状态已变化，未提交请求"); return }
         guard let device = IOBluetoothDevice(addressString: address), device.isPaired() else {
             finish(false, "目标耳机未在 Mac 配对"); return
         }
-        speakerGuard.begin(operationID)
+        // A no-session probe keeps the current output audible; drop any stray provisional mute.
+        if mutesSpeaker { speakerGuard.begin(operationID) } else { speakerGuard.release() }
         if !device.isConnected() {
             mark("connect_requested")
             let result = device.openConnection(self, withPageTimeout: 8000, authenticationRequired: false)

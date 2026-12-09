@@ -28,6 +28,16 @@ final class ObservationTests: XCTestCase {
         receive(epoch: "new-session"); XCTAssertEqual(engine.title, "暂不建议切换")
         XCTAssertTrue(engine.reason.contains("已有播放"))
     }
+    func testNewMacStartWithoutSessionBecomesProbeCandidate() {
+        engine.mac.connection = "disconnected"; receive()
+        XCTAssertFalse(engine.probeCandidate); XCTAssertTrue(engine.reason.contains("两端均未连接"))
+        engine.mac.event += 1; engine.evaluate(online: true); XCTAssertFalse(engine.probeCandidate) // Not playing.
+        engine.mac.playing = "active"; engine.mac.event += 1; engine.evaluate(online: true)
+        XCTAssertTrue(engine.probeCandidate); XCTAssertEqual(engine.actionCandidate, "mac")
+        XCTAssertFalse(engine.offlineCandidate); XCTAssertTrue(engine.title.contains("试连"))
+        now += 9; engine.evaluate(online: false); XCTAssertFalse(engine.probeCandidate)
+        XCTAssertTrue(engine.usageStatus.contains("试连"))
+    }
     func testNeverSuggestsWhenBothDisconnectedOrUnknown() {
         engine.mac.connection = "disconnected"; startPhone()
         XCTAssertTrue(engine.reason.contains("两端均未连接"))

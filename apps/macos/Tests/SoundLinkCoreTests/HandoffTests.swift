@@ -404,4 +404,75 @@ final class HandoffTests: XCTestCase {
         o.allowOfflineMac = false
         XCTAssertFalse(h.macPreMuteAllowed(o, available: true, pending: true))
     }
+
+    /// No usage session: the Mac may page the headphones once, without muting the speaker.
+    func bothDisconnected() { o.mac.connection = "disconnected"; phone.connection = "disconnected"; sync() }
+    func testProbeConnectsOnceWithoutMuteWhenBothEndsDisconnected() throws {
+        bothDisconnected(); XCTAssertNil(o.phoneUseAge)
+        XCTAssertFalse(h.macPreMuteAllowed(o, available: true, pending: true))
+        o.mac.event += 1; sync()
+        let t = try XCTUnwrap(h.takeMacAction())
+        XCTAssertTrue(t.probe); XCTAssertFalse(t.offlineMac); XCTAssertNil(h.takeMacAction())
+        XCTAssertFalse(h.macPreMuteAllowed(o, available: true, pending: true))
+        XCTAssertTrue(h.macCanMutate(t.id, observation: o)); XCTAssertNil(h.object["command"])
+        h.macVerified(t.id, observation: o)
+        XCTAssertNil(h.transaction); XCTAssertNil(h.object["command"]); XCTAssertNil(h.takeMacPause())
+        XCTAssertEqual(h.lastOutcome, "succeeded"); XCTAssertTrue(h.status.contains("试连"))
+    }
+    func testProbeWhenPhoneOfflineWithoutSessionFollowsOfflineSwitch() throws {
+        bothDisconnected()
+        now += 7200; o.allowOfflineMac = false
+        o.mac.event += 1; o.evaluate(online: false); h.tick(o, available: true)
+        XCTAssertNil(h.takeMacAction())
+        o.allowOfflineMac = true
+        o.mac.event += 1; o.evaluate(online: false); h.tick(o, available: true)
+        let t = try XCTUnwrap(h.takeMacAction()); XCTAssertTrue(t.probe); XCTAssertFalse(t.offlineMac)
+    }
+    func testProbeNeverStartsFromUnknownProtectedOrBaselineLessState() throws {
+        bothDisconnected()
+        o.mac.connection = "unknown"; o.mac.event += 1; sync(); XCTAssertNil(h.takeMacAction())
+        o.mac.connection = "disconnected"; phone.protectedAudio = true; sync()
+        o.mac.event += 1; sync(); XCTAssertNil(h.takeMacAction())
+        phone.protectedAudio = false; sync()
+        o.mac.playing = "idle"; o.mac.event += 1; sync(); XCTAssertNil(h.takeMacAction())
+        o.mac.playing = "active"; o.invalidate()
+        o.mac.event += 1; o.evaluate(online: false); h.tick(o, available: true)
+        XCTAssertNil(h.takeMacAction()); XCTAssertNil(h.transaction)
+    }
+    func testProbeFailureLeavesNoLockAndRetriesAfterCooldown() throws {
+        bothDisconnected(); o.mac.event += 1; sync()
+        let t = try XCTUnwrap(h.takeMacAction())
+        h.failed(t.id, "连接超时（10 秒）")
+        XCTAssertNil(h.transaction); XCTAssertTrue(h.status.contains("试连未连上"))
+        XCTAssertFalse(o.offlineRetryBlocked); XCTAssertNil(o.phoneUseAge)
+        XCTAssertEqual(h.object["cooldown"] as? Bool, false); XCTAssertEqual(h.lastOutcome, "")
+        XCTAssertTrue(o.probeRetryBlocked)
+        now += 12; o.mac.event += 1; sync(); XCTAssertNil(h.takeMacAction()); XCTAssertNil(h.transaction)
+        now += ObservationEngine.probeRetryCooldown; sync(); XCTAssertNil(h.transaction) // Time alone never retries.
+        o.mac.event += 1; sync()
+        XCTAssertTrue(try XCTUnwrap(h.takeMacAction()).probe)
+    }
+    func testProbeTimeoutRestoresNothingAndCoolsDown() throws {
+        bothDisconnected(); o.mac.event += 1; sync()
+        let t = try XCTUnwrap(h.transaction)
+        now = t.deadline; h.tick(o, available: true)
+        h.macVerified(t.id, observation: o) // Late success cannot undo the timeout.
+        XCTAssertNil(h.transaction); XCTAssertTrue(h.status.contains("试连未连上")); XCTAssertTrue(o.probeRetryBlocked)
+        XCTAssertFalse(o.offlineRetryBlocked)
+    }
+    func testProbeSuccessEstablishesSessionThenNormalHandoffApplies() throws {
+        bothDisconnected(); o.mac.event += 1; sync()
+        let t = try XCTUnwrap(h.takeMacAction())
+        o.mac.connection = "connected"; h.macVerified(t.id, observation: o); sync()
+        XCTAssertNotNil(o.phoneUseAge)
+        phoneStarts()
+        let next = try XCTUnwrap(h.transaction)
+        XCTAssertEqual(next.destination, "phone"); XCTAssertFalse(next.probe)
+    }
+    func testProbeTurnsReadOnlyWhenPhoneReportsProtection() throws {
+        bothDisconnected(); o.mac.event += 1; sync()
+        let t = try XCTUnwrap(h.takeMacAction())
+        phone.protectedAudio = true; o.receive(phone.object, epoch: "epoch"); o.evaluate(online: true)
+        XCTAssertFalse(h.macCanMutate(t.id, observation: o)); XCTAssertTrue(h.valid(t.id))
+    }
 }
